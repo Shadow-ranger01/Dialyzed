@@ -37,6 +37,8 @@ from database import (
     update_report,
     get_reports,
     delete_report,
+    get_patient_profile,
+    save_patient_profile,
 )
 
 
@@ -87,14 +89,46 @@ def today_str() -> str:
 
 
 def to_date_str(val) -> str:
-    """Convert a date/datetime/str value to an ISO YYYY-MM-DD string."""
+    """Convert a date/datetime/str value to a local ISO YYYY-MM-DD string."""
     if val is None:
         return today_str()
     if isinstance(val, str):
-        return val[:10]
+        s = val.strip()
+        if "T" in s and (s.endswith("Z") or "+" in s[10:] or "-" in s[10:]):
+            try:
+                dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                return dt.astimezone().date().isoformat()
+            except ValueError:
+                pass
+        return s[:10]
     if isinstance(val, datetime):
+        if val.tzinfo is not None:
+            return val.astimezone().date().isoformat()
         return val.date().isoformat()
     return val.isoformat()
+
+
+def open_date_picker(page: ft.Page, current_iso: str, on_picked) -> None:
+    """Open a Material DatePicker with safe datetime bounds and UTC-to-local conversion."""
+    try:
+        cur_dt = datetime.fromisoformat(to_date_str(current_iso))
+    except ValueError:
+        cur_dt = datetime.combine(date.today(), datetime.min.time())
+
+    def on_change(ev):
+        raw = getattr(ev.control, "value", None)
+        if raw is None:
+            raw = getattr(ev, "data", None)
+        if raw is not None:
+            on_picked(to_date_str(raw))
+
+    dp = ft.DatePicker(
+        first_date=datetime(2020, 1, 1),
+        last_date=datetime(2035, 12, 31),
+        value=cur_dt,
+        on_change=on_change,
+    )
+    open_dialog(page, dp)
 
 
 def greeting_text() -> str:
@@ -202,6 +236,8 @@ def show_snack(page: ft.Page, message: str, bgcolor: str = TEXT_DARK) -> None:
 def open_dialog(page: ft.Page, dlg: ft.DialogControl) -> None:
     """Open any DialogControl (AlertDialog, BottomSheet, DatePicker) safely."""
     if hasattr(page, "show_dialog"):
+        if hasattr(page, "_dialogs") and dlg in page._dialogs.controls:
+            return
         page.show_dialog(dlg)
     else:
         page.overlay.append(dlg)
@@ -309,6 +345,8 @@ class DashboardView:
         self.page = page
         self.selected_date = today_str()
 
+        self.greeting_txt = ft.Text(f"{greeting_text()} 👋", size=20, weight=ft.FontWeight.BOLD, color=TEXT_DARK)
+        self.patient_sub_txt = ft.Text("Tap profile to add patient info", size=12, color=TEXT_MUTED)
         self.date_label_btn = ft.Text(self.selected_date, size=12, weight=ft.FontWeight.W_600, color=PRIMARY)
         self.day_strip_row = ft.Row(spacing=6, alignment=ft.MainAxisAlignment.SPACE_BETWEEN)
         self.hero_slot = ft.Container()
@@ -322,16 +360,26 @@ class DashboardView:
         self._populate()
         return ft.Column(
             [
-                # Top greeting header
+                # Top greeting & patient profile header
                 ft.Row(
                     [
-                        ft.Column(
-                            [
-                                ft.Text(f"{greeting_text()} 👋", size=20, weight=ft.FontWeight.BOLD, color=TEXT_DARK),
-                                ft.Text("Meds, BP & O2 tracker", size=12, color=TEXT_MUTED),
-                            ],
-                            spacing=1,
+                        ft.Container(
+                            content=ft.Icon(ft.Icons.PERSON_ROUNDED, size=20, color=PRIMARY),
+                            width=40,
+                            height=40,
+                            bgcolor=PRIMARY_SOFT,
+                            border_radius=14,
+                            alignment=ft.Alignment.CENTER,
+                            tooltip="Edit patient info",
+                            on_click=lambda _: self.open_patient_modal(),
+                        ),
+                        ft.Container(
+                            content=ft.Column(
+                                [self.greeting_txt, self.patient_sub_txt],
+                                spacing=1,
+                            ),
                             expand=True,
+                            on_click=lambda _: self.open_patient_modal(),
                         ),
                         ft.Container(
                             content=ft.Row(
@@ -347,6 +395,7 @@ class DashboardView:
                             on_click=self._pick_date,
                         ),
                     ],
+                    spacing=10,
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 ),
@@ -426,6 +475,21 @@ class DashboardView:
         )
 
     def _populate(self) -> None:
+        profile = get_patient_profile()
+        p_name = (profile.get("name") or "").strip()
+        self.greeting_txt.value = f"{greeting_text()}, {p_name} 👋" if p_name else f"{greeting_text()} 👋"
+
+        meta_parts = []
+        if profile.get("age"):
+            meta_parts.append(f"Age {profile['age']}")
+        if profile.get("blood_group"):
+            meta_parts.append(profile["blood_group"])
+        if profile.get("dry_weight") is not None:
+            meta_parts.append(f"Dry Wt {profile['dry_weight']:.1f} kg")
+        if profile.get("doctor_name"):
+            meta_parts.append(f"Dr. {profile['doctor_name']}")
+        self.patient_sub_txt.value = " • ".join(meta_parts) if meta_parts else "Tap profile icon to add patient info"
+
         self.date_label_btn.value = self.selected_date
         self._build_day_strip()
 
@@ -476,6 +540,7 @@ class DashboardView:
                     bgcolor=PRIMARY if is_sel else SURFACE,
                     border_radius=14,
                     border=None if is_sel else ft.Border.all(1, PRIMARY if is_today else BORDER_SUBTLE),
+                    animate=ft.Animation(180, ft.AnimationCurve.EASE_OUT),
                     shadow=ft.BoxShadow(
                         blur_radius=10,
                         color=ft.Colors.with_opacity(0.28, PRIMARY),
@@ -1028,17 +1093,87 @@ class DashboardView:
         self.refresh()
 
     def _pick_date(self, e) -> None:
-        def on_change(ev):
-            self.selected_date = to_date_str(ev.control.value)
-            self.refresh()
+        open_date_picker(self.page, self.selected_date, self._select_date)
 
-        dp = ft.DatePicker(
-            first_date=date(2020, 1, 1),
-            last_date=date(2030, 12, 31),
-            value=date.fromisoformat(self.selected_date),
-            on_change=on_change,
+    def open_patient_modal(self) -> None:
+        """Open BottomSheet to enter/update patient name and clinical profile details."""
+        prof = get_patient_profile()
+        name_tf = rounded_input("Patient Name", value=prof.get("name") or "", hint="e.g. Rahim Uddin")
+        age_tf = rounded_input("Age", value=prof.get("age") or "", hint="45", input_filter=INT_FILTER(), keyboard_type=ft.KeyboardType.NUMBER, expand=True)
+        blood_tf = rounded_input("Blood Group", value=prof.get("blood_group") or "", hint="O+", expand=True)
+        dry_wt_tf = rounded_input(
+            "Dry Weight (kg)",
+            value=str(prof["dry_weight"]) if prof.get("dry_weight") is not None else "",
+            hint="68.0",
+            input_filter=DECIMAL_FILTER(),
+            keyboard_type=ft.KeyboardType.NUMBER,
+            expand=True,
         )
-        open_dialog(self.page, dp)
+        doc_tf = rounded_input("Doctor Name", value=prof.get("doctor_name") or "", hint="Dr. Rahman", expand=True)
+        notes_tf = rounded_input(
+            "Allergies / Medical Notes",
+            value=prof.get("notes") or "",
+            hint="Dialysis schedule, allergies, emergency contact...",
+            multiline=True,
+            min_lines=2,
+        )
+
+        sheet_ref: Dict[str, Optional[ft.BottomSheet]] = {"sheet": None}
+
+        def save_patient(_):
+            dw_raw = (dry_wt_tf.value or "").strip()
+            try:
+                dw = float(dw_raw) if dw_raw else None
+            except ValueError:
+                show_snack(self.page, "Enter a valid dry weight number", DANGER)
+                return
+
+            save_patient_profile(
+                name=name_tf.value or "",
+                age=age_tf.value or "",
+                blood_group=blood_tf.value or "",
+                dry_weight=dw,
+                doctor_name=doc_tf.value or "",
+                notes=notes_tf.value or "",
+            )
+            close_dialog(self.page, sheet_ref["sheet"])
+            self.refresh()
+            show_snack(self.page, "Patient info saved!", SUCCESS)
+
+        sheet = ft.BottomSheet(
+            show_drag_handle=True,
+            scrollable=True,
+            bgcolor=SURFACE,
+            content=ft.Container(
+                padding=ft.Padding.only(left=18, right=18, bottom=22, top=4),
+                content=ft.Column(
+                    [
+                        ft.Text("Patient Information", size=17, weight=ft.FontWeight.BOLD, color=TEXT_DARK),
+                        ft.Text("Displayed on your daily health dashboard", size=12, color=TEXT_MUTED),
+                        name_tf,
+                        ft.Row([age_tf, blood_tf], spacing=10),
+                        ft.Row([dry_wt_tf, doc_tf], spacing=10),
+                        notes_tf,
+                        ft.FilledButton(
+                            content="Save Patient Info",
+                            icon=ft.Icons.CHECK_ROUNDED,
+                            on_click=save_patient,
+                            style=ft.ButtonStyle(
+                                bgcolor=PRIMARY,
+                                color=ft.Colors.WHITE,
+                                shape=ft.RoundedRectangleBorder(radius=14),
+                                padding=ft.Padding.symmetric(vertical=14),
+                            ),
+                        ),
+                    ],
+                    spacing=10,
+                    tight=True,
+                    horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                ),
+            ),
+        )
+        sheet_ref["sheet"] = sheet
+        open_dialog(self.page, sheet)
 
     def _toggle_taken(self, record_id: int) -> None:
         updated = toggle_med_taken(record_id)
@@ -1479,17 +1614,11 @@ class DialysisView:
         self.page.update()
 
     def _pick_date(self, e) -> None:
-        def on_change(ev):
-            self.selected_date = to_date_str(ev.control.value)
+        def picked(iso_date: str):
+            self.selected_date = iso_date
             self.refresh()
 
-        dp = ft.DatePicker(
-            first_date=date(2020, 1, 1),
-            last_date=date(2030, 12, 31),
-            value=date.fromisoformat(self.selected_date),
-            on_change=on_change,
-        )
-        open_dialog(self.page, dp)
+        open_date_picker(self.page, self.selected_date, picked)
 
     def _parse_optional_float(self, val: Optional[str]) -> Optional[float]:
         s = (val or "").strip()
@@ -1526,7 +1655,9 @@ class DialysisView:
     def open_edit_modal(self, record: Optional[Dict] = None) -> None:
         """Open BottomSheet to add or edit a dialysis session."""
         is_edit = record is not None
-        d_val = record["entry_date"] if is_edit else self.selected_date
+        d_state = {"val": record["entry_date"] if is_edit else self.selected_date}
+        modal_date_txt = ft.Text(d_state["val"], size=13, weight=ft.FontWeight.W_600, color=PRIMARY)
+
         w_tf = rounded_input(
             "Weight (kg)",
             value=str(record["weight"]) if is_edit and record.get("weight") is not None else "",
@@ -1548,13 +1679,20 @@ class DialysisView:
             keyboard_type=ft.KeyboardType.NUMBER,
         )
         n_tf = rounded_input("Notes", value=(record.get("notes") or "") if is_edit else "")
-        date_tf = rounded_input("Date (YYYY-MM-DD)", value=d_val)
+
+        def pick_modal_date(_):
+            def picked(iso_date: str):
+                d_state["val"] = iso_date
+                modal_date_txt.value = iso_date
+                self.page.update()
+
+            open_date_picker(self.page, d_state["val"], picked)
 
         sheet_ref: Dict[str, Optional[ft.BottomSheet]] = {"sheet": None}
 
         def save_modal(_):
             try:
-                dt_str = to_date_str(date.fromisoformat((date_tf.value or "").strip()))
+                dt_str = to_date_str(date.fromisoformat(d_state["val"]))
                 w = self._parse_optional_float(w_tf.value)
                 wat = self._parse_optional_float(water_tf.value)
                 b = self._parse_optional_float(b_tf.value) or 0.0
@@ -1567,7 +1705,7 @@ class DialysisView:
                 self.refresh()
                 show_snack(self.page, "Session updated!" if is_edit else "Session saved!", SUCCESS)
             except ValueError:
-                show_snack(self.page, "Check date (YYYY-MM-DD) and numeric fields", DANGER)
+                show_snack(self.page, "Please enter valid numeric fields", DANGER)
 
         sheet = ft.BottomSheet(
             show_drag_handle=True,
@@ -1577,8 +1715,26 @@ class DialysisView:
                 padding=ft.Padding.only(left=18, right=18, bottom=22, top=4),
                 content=ft.Column(
                     [
-                        ft.Text("Edit Dialysis Session" if is_edit else "New Dialysis Session", size=17, weight=ft.FontWeight.BOLD, color=TEXT_DARK),
-                        date_tf,
+                        ft.Row(
+                            [
+                                ft.Text("Edit Dialysis Session" if is_edit else "New Dialysis Session", size=17, weight=ft.FontWeight.BOLD, color=TEXT_DARK, expand=True),
+                                ft.Container(
+                                    content=ft.Row(
+                                        [
+                                            ft.Icon(ft.Icons.CALENDAR_TODAY_ROUNDED, size=14, color=PRIMARY),
+                                            modal_date_txt,
+                                        ],
+                                        spacing=5,
+                                    ),
+                                    bgcolor=PRIMARY_SOFT,
+                                    padding=ft.Padding.symmetric(horizontal=10, vertical=7),
+                                    border_radius=10,
+                                    on_click=pick_modal_date,
+                                ),
+                            ],
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
                         ft.Row([w_tf, water_tf], spacing=10),
                         b_tf,
                         n_tf,
@@ -2069,18 +2225,12 @@ class ReportsView:
         )
 
         def pick_r_date(_):
-            def on_change(ev):
-                r_date["val"] = to_date_str(ev.control.value)
-                date_txt.value = r_date["val"]
+            def picked(iso_date: str):
+                r_date["val"] = iso_date
+                date_txt.value = iso_date
                 self.page.update()
 
-            dp = ft.DatePicker(
-                first_date=date(2020, 1, 1),
-                last_date=date(2030, 12, 31),
-                value=date.fromisoformat(r_date["val"]),
-                on_change=on_change,
-            )
-            open_dialog(self.page, dp)
+            open_date_picker(self.page, r_date["val"], picked)
 
         async def attach_from_device(_):
             try:
@@ -2238,10 +2388,20 @@ class MedsDialysisApp:
         self.dialysis_view = DialysisView(page)
         self.reports_view = ReportsView(page, file_picker=self.file_picker)
 
-        self.content_area = ft.Container(
-            content=self.dashboard_view.build(),
+        self.switcher = ft.AnimatedSwitcher(
+            content=self._tab_control(0),
+            duration=220,
+            reverse_duration=160,
+            switch_in_curve=ft.AnimationCurve.EASE_OUT,
+            switch_out_curve=ft.AnimationCurve.EASE_IN,
+            transition=ft.AnimatedSwitcherTransition.FADE,
             expand=True,
-            padding=ft.Padding.symmetric(horizontal=16, vertical=12),
+        )
+
+        self.content_area = ft.Container(
+            content=self.switcher,
+            expand=True,
+            padding=ft.Padding.only(left=16, right=16, top=28, bottom=12),
             bgcolor=BG,
         )
 
@@ -2301,15 +2461,20 @@ class MedsDialysisApp:
         idx = int(e.control.selected_index)
         self.switch_tab(idx)
 
+    def _tab_control(self, idx: int) -> ft.Control:
+        if idx == 0:
+            ctrl = self.dashboard_view.build()
+        elif idx == 1:
+            ctrl = self.dialysis_view.build()
+        else:
+            ctrl = self.reports_view.build()
+        ctrl.key = f"tab_{idx}"
+        return ctrl
+
     def switch_tab(self, idx: int) -> None:
         self.current_index = idx
         self.nav_bar.selected_index = idx
-        if idx == 0:
-            self.content_area.content = self.dashboard_view.build()
-        elif idx == 1:
-            self.content_area.content = self.dialysis_view.build()
-        else:
-            self.content_area.content = self.reports_view.build()
+        self.switcher.content = self._tab_control(idx)
         self.page.update()
 
     def build(self) -> ft.Control:

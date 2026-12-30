@@ -260,6 +260,27 @@ root = app.build()
 dash_col = app.dashboard_view.build()
 check("Dashboard root Column uses STRETCH alignment", dash_col.horizontal_alignment == ft.CrossAxisAlignment.STRETCH)
 
+# Check Dashboard top spacing & fluent AnimatedSwitcher
+check("Content area has top padding down from ceiling", app.content_area.padding.top >= 24)
+check("App uses AnimatedSwitcher for fluent tab transitions", isinstance(app.switcher, ft.AnimatedSwitcher))
+
+# Patient profile DB + UI entry
+app.dashboard_view.open_patient_modal()
+p_sheet = page.dialogs[-1]
+p_tfs = find_controls(p_sheet, lambda c: isinstance(c, ft.TextField))
+p_tfs[0].value = "Rahim Uddin"
+p_tfs[1].value = "48"
+p_tfs[2].value = "O+"
+p_tfs[3].value = "68.5"
+p_tfs[4].value = "Dr. Rahman"
+p_tfs[5].value = "No known allergies"
+p_save = find_controls(p_sheet, lambda c: isinstance(c, ft.FilledButton))[0]
+p_save.on_click(FakeEvent(p_save))
+
+dash_after_patient = collect_text(app.content_area)
+check("Dashboard greeting shows patient name", "Rahim Uddin" in dash_after_patient)
+check("Dashboard shows patient age, blood group & doctor", "Age 48" in dash_after_patient and "O+" in dash_after_patient and "Dr. Rahman" in dash_after_patient)
+
 # --- Flow A: Add Medication + BP + O2 ---
 app._on_fab_click(FakeEvent())
 sheet = page.dialogs[-1]
@@ -289,13 +310,25 @@ take_btns = find_controls(
 take_btns[0].on_click(FakeEvent(take_btns[0]))
 check("Stock decremented to 14 after taking med", "Stock: 14" in collect_text(app.content_area))
 
-# --- Flow B: Dialysis alignment + Taka (৳) currency ---
+# --- Flow B: Dialysis alignment + Taka (৳) currency + DatePicker fix ---
 app.switch_tab(1)
 dv = app.dialysis_view
-dialysis_col = app.content_area.content
+dialysis_col = app.switcher.content
 check("Dialysis root Column uses STRETCH alignment", dialysis_col.horizontal_alignment == ft.CrossAxisAlignment.STRETCH)
 check("Dialysis bill_tf and notes_tf both expand cleanly", dv.bill_tf.expand == 2 and dv.notes_tf.expand == 3)
 check("Dialysis bill label uses Taka symbol (৳)", "৳" in (dv.bill_tf.label or ""))
+
+# Test Dialysis DatePicker opens and updates selected_date cleanly
+dv._pick_date(FakeEvent())
+dp = page.dialogs[-1]
+check("Dialysis _pick_date opens DatePicker", isinstance(dp, ft.DatePicker))
+from datetime import datetime as _dt, timezone as _tz
+picked_local = _dt(2026, 12, 25, 0, 0).astimezone(_tz.utc)
+dp.value = picked_local
+dp.on_change(FakeEvent(dp))
+page.pop_dialog()
+expected_local = picked_local.astimezone().date().isoformat()
+check("Dialysis DatePicker updates selected_date accurately across timezones", dv.selected_date == expected_local and dv.date_btn_txt.value == expected_local)
 
 dv.weight_tf.value = "68.5"
 dv.water_tf.value = "2.45"
@@ -318,7 +351,7 @@ check(
 
 # --- Flow C: Reports alignment + Device Memory File Uploads ---
 app.switch_tab(2)
-rep_col = app.content_area.content
+rep_col = app.switcher.content
 check("Reports root Column uses STRETCH alignment", rep_col.horizontal_alignment == ft.CrossAxisAlignment.STRETCH)
 
 # Create temporary device files to simulate picking from device memory

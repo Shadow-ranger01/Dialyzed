@@ -79,6 +79,21 @@ def init_db(db_path: Optional[str] = None) -> None:
             """
         )
 
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS patient_profile (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                name TEXT DEFAULT '',
+                age TEXT DEFAULT '',
+                blood_group TEXT DEFAULT '',
+                dry_weight REAL,
+                doctor_name TEXT DEFAULT '',
+                notes TEXT DEFAULT '',
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+
         # Safe migrations for pre-existing DB files
         _ensure_column(cur, "daily_health", "taken", "INTEGER DEFAULT 0")
         _ensure_column(cur, "dialysis", "notes", "TEXT")
@@ -533,6 +548,70 @@ def delete_report(record_id: int, db_path: Optional[str] = None) -> None:
     try:
         cur = conn.cursor()
         cur.execute("DELETE FROM reports WHERE id = ?", (record_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Patient Profile (single-row settings/info)
+# ---------------------------------------------------------------------------
+def get_patient_profile(db_path: Optional[str] = None) -> Dict:
+    """Return the patient profile dict, or defaults if not set yet."""
+    conn = get_connection(db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM patient_profile WHERE id = 1")
+        row = cur.fetchone()
+        return dict(row) if row else {
+            "id": 1,
+            "name": "",
+            "age": "",
+            "blood_group": "",
+            "dry_weight": None,
+            "doctor_name": "",
+            "notes": "",
+        }
+    finally:
+        conn.close()
+
+
+def save_patient_profile(
+    name: str,
+    age: str = "",
+    blood_group: str = "",
+    dry_weight: Optional[float] = None,
+    doctor_name: str = "",
+    notes: str = "",
+    db_path: Optional[str] = None,
+) -> None:
+    """Insert or update the single patient profile record (id = 1)."""
+    conn = get_connection(db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO patient_profile (id, name, age, blood_group, dry_weight, doctor_name, notes, updated_at)
+            VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                age = excluded.age,
+                blood_group = excluded.blood_group,
+                dry_weight = excluded.dry_weight,
+                doctor_name = excluded.doctor_name,
+                notes = excluded.notes,
+                updated_at = excluded.updated_at
+            """,
+            (
+                name.strip(),
+                age.strip(),
+                blood_group.strip(),
+                dry_weight,
+                doctor_name.strip(),
+                notes.strip(),
+                datetime.now().isoformat(),
+            ),
+        )
         conn.commit()
     finally:
         conn.close()
